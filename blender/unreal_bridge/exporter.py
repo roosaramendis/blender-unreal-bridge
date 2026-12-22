@@ -14,17 +14,21 @@ import math
 
 from mathutils import Matrix, Vector
 
-from . import baker, hierarchy
+from . import alpha as alpha_mod
+from . import baker, graph, hierarchy, skeletal
 from .materials import MaterialExporter
 
 FORMAT_VERSION = 3
-ADDON_VERSION = "0.15.0"
+ADDON_VERSION = "0.19.2"
 MESH_TYPES = {'MESH', 'CURVE', 'SURFACE', 'FONT', 'META'}
 POINTER_FILE = os.path.join(os.path.expanduser("~"), ".config", "blender_bridge", "last_export.json")
 # Blender image format -> extension Unreal can import
 IMAGE_EXT = {'PNG': '.png', 'JPEG': '.jpg', 'TARGA': '.tga', 'TARGA_RAW': '.tga', 'BMP': '.bmp',
              'TIFF': '.tif', 'OPEN_EXR': '.exr', 'HDR': '.hdr'}
 COPY_EXT = {'.png', '.jpg', '.jpeg', '.tga', '.bmp', '.tif', '.tiff', '.exr', '.hdr'}
+# Formats Unreal's importer can't be trusted with (BC7 .dds and partial mip chains are refused);
+# Blender decodes these and they are written as PNG, exactly as Blender shows them.
+DECODE_EXT = {'.dds', '.webp', '.cin', '.dpx', '.sgi', '.rgb', '.jp2', '.j2c'}
 
 
 class ExportError(Exception):
@@ -147,6 +151,101 @@ def _camera_entry(obj, matrix, unit, scene):
         focus = (c.dof.focus_object.matrix_world.translation - matrix.translation).length
     e["focus_distance"] = focus * unit
     return e
+
+
+def _has_anim(idb):
+    ad = getattr(idb, "animation_data", None) if idb is not None else None
+    return bool(ad and (ad.action or len(ad.drivers) or len(ad.nla_tracks)))
+
+
+def _chain_moves(obj):
+    """Can this object's world position change over time? Keyframes, drivers, constraints
+    (Camera Solver, Follow Path, Track To, ...) on it or on any of its parents."""
+    seen = set()
+    while obj is not None and obj.name not in seen:
+        seen.add(obj.name)
+        if _has_anim(obj) or len(obj.constraints):
+            return True
+        if obj.parent_type == 'BONE' and obj.parent is not None and _has_anim(obj.parent):
+            return True
+        obj = obj.parent
+    return False
+
+
+def camera_moves(obj):
+    """Might this camera change over the frame range (position, focal length or focus)?"""
+    cam = obj.data
+    focus = cam.dof.focus_object
+    return (_chain_moves(obj) or _has_anim(cam)
+            or (focus is not None and _chain_moves(focus)))
+
+
+def frame_rate(render):
+    """Scene frame rate as an exact fraction: 24 -> (24, 1), 23.976 -> (24000, 1001)."""
+    from fractions import Fraction
+    base = Fraction(render.fps_base).limit_denominator(1000)     # 1.001 is stored as 1.00100004...
+    rate = Fraction(render.fps) / base
+    return [rate.numerator, rate.denominator]
+
+
+def _camera_sample(obj, depsgraph, unit):
+    ev = obj.evaluated_get(depsgraph)
+    m = ev.matrix_world.copy()
+    aim = to_unreal_aim(m, unit)
+    cam = ev.data
+    focus = cam.dof.focus_distance
+    if cam.dof.focus_object is not None:
+        f = cam.dof.focus_object.evaluated_get(depsgraph).matrix_world.translation
+        focus = (f - m.translation).length
+    return aim, cam.lens, focus * unit
+
+
+def sample_cameras(context, scene, cams, unit):
+    """Step through every frame of the scene and record where each camera really is.
+    cams: {name: camera object}. Yields (fraction, text) for progress; returns
+    {name: animation entry} for the cameras that actually change. The scene is always put back
+    on the frame it was on."""
+    start, end = scene.frame_start, scene.frame_end
+    if end < start or not cams:
+        return {}
+    tracks = {n: {"location": [], "forward": [], "up": [], "lens": [], "focus_distance": []} for n in cams}
+    frame0, sub0 = scene.frame_current, scene.frame_subframe
+    total = end - start + 1
+    try:
+        for i, f in enumerate(range(start, end + 1)):
+            scene.frame_set(f)
+            dg = context.evaluated_depsgraph_get()
+            for n, obj in cams.items():
+                aim, lens, focus = _camera_sample(obj, dg, unit)
+                t = tracks[n]
+                t["location"].append([round(v, 4) for v in aim["location"]])
+                t["forward"].append([round(v, 7) for v in aim["forward"]])
+                t["up"].append([round(v, 7) for v in aim["up"]])
+                t["lens"].append(round(lens, 5))
+                t["focus_distance"].append(round(focus, 4))
+            if i % 10 == 0:
+                yield i / total, f"Camera animation: frame {f} ({i + 1} of {total})"
+    finally:
+        scene.frame_set(frame0, subframe=sub0)
+
+    def varies(values, tol):
+        first = values[0]
+        if isinstance(first, list):
+            return any(abs(a - b) > tol for v in values for a, b in zip(v, first))
+        return any(abs(v - first) > tol for v in values)
+
+    out = {}
+    for n, t in tracks.items():
+        moves = (varies(t["location"], 1e-3) or varies(t["forward"], 1e-6) or varies(t["up"], 1e-6))
+        lens = varies(t["lens"], 1e-4)
+        focus = varies(t["focus_distance"], 1e-3)
+        if not (moves or lens or focus):
+            continue
+        out[n] = {"frame_start": start, "frame_end": end, "fps": frame_rate(scene.render),
+                  "location": t["location"], "forward": t["forward"], "up": t["up"],
+                  "lens": t["lens"] if lens else None,
+                  "focus_distance": t["focus_distance"] if focus else None}
+    return out
 
 
 def _export_world(scene, out_dir, names, report):
@@ -285,6 +384,22 @@ def _mesh_key(obj, bake_scale=False):
         if any(abs(c - 1.0) > 1e-6 for c in sc):
             key += "@" + ",".join(f"{c:.5f}" for c in sc)
     return key
+
+
+def _fix_slots(obj, mesh):
+    """Material slots of a temporary mesh exactly as the object shows them (object-linked slots,
+    face indices past the end). Returns the list of materials, [None] for a mesh with none."""
+    for i, slot in enumerate(obj.material_slots):
+        if slot.link == 'OBJECT' and i < len(mesh.materials):
+            mesh.materials[i] = slot.material
+    slots = list(mesh.materials)
+    if slots:
+        idx = np.zeros(len(mesh.polygons), dtype=np.int32)
+        mesh.polygons.foreach_get("material_index", idx)
+        if idx.size and idx.max() >= len(slots):
+            mesh.polygons.foreach_set("material_index", np.clip(idx, 0, len(slots) - 1))
+        return slots
+    return [None]
 
 
 def _build_temp_mesh(obj, depsgraph, bake_scale):
@@ -461,6 +576,10 @@ def _export_image(img, tex_dir, asset_name, report):
             and os.path.isfile(src) and ext in COPY_EXT):
         dest = os.path.join(tex_dir, asset_name + ext)
         return os.path.basename(dest), (src, dest)
+    own_ext = os.path.splitext(img.filepath_raw or img.name or "")[1].lower()
+    if own_ext in DECODE_EXT or img.file_format in ('DDS', 'WEBP', '') or img.file_format not in IMAGE_EXT:
+        dest = os.path.join(tex_dir, asset_name + ".png")
+        return _decode_to_png(img, dest, report), None
     ext = IMAGE_EXT.get(img.file_format)
     if ext is None:
         report.warn(f"Image '{img.name}' has format {img.file_format}, which Unreal can't import; skipped")
@@ -480,6 +599,36 @@ def _export_image(img, tex_dir, asset_name, report):
         report.warn(f"Could not save image '{img.name}': {exc}")
         return None, None
     return os.path.basename(dest), None
+
+
+def _decode_to_png(img, dest, report):
+    """Write the pixels Blender decoded (DDS and friends) as a lossless PNG. Returns the file name."""
+    if not img.has_data:
+        try:
+            img.pixels[0]  # forces a load
+        except Exception:
+            pass
+    if not img.has_data or img.size[0] == 0:
+        report.warn(f"Image '{img.name}' has no pixel data (missing file?); skipped")
+        return None
+    w, h = img.size
+    px = np.empty(w * h * 4, np.float32)
+    tmp = None
+    try:
+        img.pixels.foreach_get(px)
+        tmp = bpy.data.images.new("__bb_png", w, h, alpha=True, float_buffer=img.is_float)
+        tmp.colorspace_settings.name = img.colorspace_settings.name
+        tmp.pixels.foreach_set(px)
+        tmp.filepath_raw = dest
+        tmp.file_format = 'PNG'
+        tmp.save()
+    except Exception as exc:
+        report.warn(f"Could not write image '{img.name}' as PNG: {exc}")
+        return None
+    finally:
+        if tmp is not None:
+            bpy.data.images.remove(tmp)
+    return os.path.basename(dest)
 
 
 def _copy_and_hash(job, path):
@@ -581,11 +730,72 @@ def export_steps(context, settings, result):
     asset_mode = settings.mode == 'ASSETS'
     unit = scene.unit_settings.scale_length * 100.0
     names = Names()
-    mat_exp = MaterialExporter(report)
+    alpha = alpha_mod.Reader(getattr(settings, "soft_alpha", 'TRANSLUCENT'))
+    mat_exp = MaterialExporter(report, alpha)
     depsgraph = context.evaluated_depsgraph_get()
     yield 0.0, "Collecting objects"
     placements = _placements(context, settings, depsgraph, report)
+    # Meshes skinned to an armature become characters (skeletal meshes), not static meshes.
+    # Characters setting: AUTO = only rigs whose bones move in the scene timeline (in Assets mode:
+    # rigs that have an action), ALL = every skinned mesh, NONE = never. Skinned meshes of other
+    # rigs stay static meshes, posed as they look, inside their armature's group like before.
+    char_mode = getattr(settings, "characters", 'AUTO')
+    chars = {}
+    if char_mode != 'NONE':
+        for p in placements:
+            if p["obj"].type == 'MESH' and p["instancer"] is None and not p.get("structural"):
+                arm = skeletal.skin_armature(p["obj"])
+                if arm is not None:
+                    chars.setdefault(arm.name, {"arm": arm, "meshes": [], "collection": p["collection"]})["meshes"].append(p)
+    if chars and char_mode == 'AUTO':
+        kept_static = []
+        for aname in sorted(chars):
+            c = chars[aname]
+            arm = c["arm"]
+            if asset_mode:
+                animated = bool(skeletal.actions_for(arm))
+            elif skeletal.is_animated(arm):
+                gen = skeletal.sample(context, scene, arm, list(range(scene.frame_start, scene.frame_end + 1)))
+                while True:
+                    try:
+                        next(gen)
+                    except StopIteration as stop:
+                        c["scene_sample"] = stop.value
+                        break
+                animated = skeletal.poses_change(c["scene_sample"]["bones"])
+            else:
+                animated = False
+            if not animated:
+                kept_static.append(aname)
+                del chars[aname]
+        if kept_static:
+            report.warn(f"{len(kept_static)} rig(s) with skinned meshes kept as static meshes, because their bones "
+                        f"don't move {'in any action' if asset_mode else 'in the scene'} (Characters: Auto): "
+                        + ", ".join(kept_static[:12]) + (" ..." if len(kept_static) > 12 else ""))
+    if chars:
+        skinned = {m["name"] for c in chars.values() for m in c["meshes"]}
+        placements = [p for p in placements if p["name"] not in skinned]
+        # Objects parented to a character's armature (props on a hand bone, ...) are placed on
+        # their own and attached to the character in Unreal, at that bone.
+        for p in placements:
+            o = p["obj"]
+            if p["instancer"] is None and o.parent is not None and o.parent.name in chars and o.type != 'ARMATURE':
+                p["parent"] = None
+                arm = o.parent
+                bone = o.parent_bone if o.parent_type == 'BONE' and o.parent_bone in arm.pose.bones else None
+                frame = arm.matrix_world @ arm.pose.bones[bone].matrix if bone else arm.matrix_world
+                # offset from the bone (or the character), the same whatever pose the rig is in
+                p["attach"] = {"character": arm.name, "bone": bone,
+                               "relative": to_unreal(frame.inverted() @ p["matrix"], unit)}
     lights, cameras = [], []
+    cam_anim = {}
+    if not asset_mode:
+        moving = {p["name"]: p["obj"] for p in placements
+                  if p["obj"].type == 'CAMERA' and p["instancer"] is None and not p.get("structural")
+                  and camera_moves(p["obj"])}
+        if moving:
+            cam_anim = yield from sample_cameras(context, scene, moving, unit)
+            depsgraph = context.evaluated_depsgraph_get()
     mesh_total = max(1, len({_mesh_key(p["obj"], asset_mode) for p in placements
                              if p["obj"].type in MESH_TYPES and not p.get("structural")}))
     work = _work_scene(scene)
@@ -614,7 +824,23 @@ def export_steps(context, settings, result):
     base_entries = {}                   # Blender material name -> resolved entry (before baking)
     materials = {}                      # manifest key -> entry
     baked_textures = {}
-    bake_on = bool(getattr(settings, "bake", True))
+    bake_on = getattr(settings, "fallback", 'BAKE') == 'BAKE'
+    rebuild = getattr(settings, "material_mode", 'CONVERT') == 'REBUILD'
+    families, functions, graph_members, graph_failed = {}, {}, {}, {}
+    if rebuild:
+        yield 0.0, "Reading material node setups"
+        used, uv_of = [], {}
+        for p in placements + [m for c in chars.values() for m in c["meshes"]]:
+            o = p["obj"]
+            if o.type not in MESH_TYPES or p.get("structural"):
+                continue
+            for slot in o.material_slots:
+                m = slot.material
+                if m is not None and m.name not in uv_of:
+                    used.append(m)
+                    uv_of[m.name] = [uv.name for uv in o.data.uv_layers] if o.type == 'MESH' else []
+        families, functions, graph_members, graph_failed = graph.build_families(
+            used, lambda m: uv_of.get(m.name, []), names, report, alpha)
     keep_normals = bool(getattr(settings, "custom_normals", True))
     no_tangents = []
     resolution = int(getattr(settings, "bake_resolution", "2048"))
@@ -625,8 +851,22 @@ def export_steps(context, settings, result):
 
     def resolve(mat):
         if mat.name not in base_entries:
-            base_entries[mat.name] = mat_exp.export_material(mat)
+            member = graph_members.get(mat.name)
+            if member is None:
+                base_entries[mat.name] = mat_exp.export_material(mat)
+            else:
+                base_entries[mat.name] = graph_entry(mat, member)
         return base_entries[mat.name]
+
+    def graph_entry(mat, member):
+        """A material rebuilt as an instance of its family's base material."""
+        for name, iname in member["textures"].items():
+            img = bpy.data.images.get(iname) if iname else None
+            if img is not None:
+                mat_exp._use_image(img, "color" if member["samplers"][name] == "color" else "data")
+        return {"name": mat.name, "shader": "graph", "blend_mode": member["blend_mode"],
+                "two_sided": member["two_sided"], "channels": {}, "extra": {}, "warnings": [],
+                "bake_warnings": [], "node_tree": mat_exp.dump_tree(mat.node_tree), "graph": member}
 
     def material_key(mat, entry):
         """Materials identical in every node, link and value share one Unreal material."""
@@ -652,6 +892,189 @@ def export_steps(context, settings, result):
             stand_ins[slot_name] = mat      # its real name may differ if the name was taken
         return stand_ins[slot_name]
 
+    def assign_slots(obj, mesh, tmp, slots, asset):
+        """Material slots of one exported mesh: bake what needs baking, give every slot a stand-in
+        material named after its Unreal Material Instance. Returns (slot keys, slot names, baked)."""
+        entries = [resolve(m) if m is not None else None for m in slots]
+        variants = [None] * len(slots)
+        if bake_on and any(e is not None and baker.needs_bake(e) for e in entries):
+            stems = [f"{m.name}_{asset[3:]}" if m is not None else "" for m in slots]
+            yield 0.75 * len(meshes) / mesh_total, f"Baking materials of {obj.name}"
+            with context.temp_override(scene=work, view_layer=work.view_layers[0]):
+                variants, new_tex, ok = baker.bake_mesh(context, tmp, slots, entries, stems, tex_dir,
+                                                        resolution, names, report)
+            baked_textures.update(new_tex)
+            if ok:
+                _first_uv(mesh, baker.BAKE_UV)
+        if not any(v is not None for v in variants):
+            _first_uv(mesh)
+        # One stand-in material per slot, named after the Unreal Material Instance it gets.
+        # A material used in two slots gives two stand-ins (MI_X, MI_X__slot2) so both slots
+        # survive the FBX export; both point to the same Unreal material.
+        repeats = {}
+        for m in slots:
+            if m is not None:
+                repeats[m.name] = repeats.get(m.name, 0) + 1
+        slot_keys, slot_names, seen = [], [], {}
+        for i, m in enumerate(slots):
+            if m is None:
+                mat_key = "__empty__"
+                mi_name = register(mat_key, empty_entry(), "EmptySlot")
+            elif variants[i] is not None:
+                mat_key = f"{material_key(m, entries[i])}@{asset}"
+                if repeats[m.name] > 1:
+                    mat_key += f"#{i}"      # each slot was baked on its own
+                mi_name = register(mat_key, variants[i], f"{m.name}_{asset[3:]}")
+            else:
+                mat_key = material_key(m, entries[i])
+                mi_name = register(mat_key, base_entries[mat_key], mat_key)
+            n = seen[mi_name] = seen.get(mi_name, 0) + 1
+            stand = stand_in(mi_name if n == 1 else f"{mi_name}__slot{n}")
+            if i < len(mesh.materials):
+                mesh.materials[i] = stand
+            else:                   # a mesh with no slots at all gets one neutral slot
+                mesh.materials.append(stand)
+            slot_keys.append(mat_key)
+            slot_names.append(stand.name)
+        return slot_keys, slot_names, any(v is not None for v in variants)
+
+    characters, char_places, temp_actions = {}, [], []
+    export_anims = bool(getattr(settings, "export_animations", True))
+
+    def drive(gen, text, start_frac, span):
+        """Run a skeletal.sample generator, yielding progress; returns its result."""
+        i = 0
+        while True:
+            try:
+                next(gen)
+            except StopIteration as stop:
+                return stop.value
+            i += 1
+            if i % 10 == 0:
+                yield start_frac + span * min(1.0, i / 1000.0), f"{text}: frame {i}"
+
+    def anim_entry(arm, tmp_arm, bones, label, char_dir, frame_start):
+        n = len(next(iter(bones.values()))) if bones else 0
+        asset = names.make("A_", f"{arm.name}_{label}")
+        act = skeletal.baked_action(tmp_arm, bones, asset)
+        temp_actions.append(act)
+        path = os.path.join(char_dir, asset + ".fbx")
+        skeletal.export_fbx(context, work, [tmp_arm], tmp_arm, path, animation=True, frame_end=n - 1)
+        tmp_arm.animation_data.action = None
+        return {"asset_name": asset, "file": "characters/" + asset + ".fbx", "sha1": _sha1(path),
+                "frames": n, "frame_start": frame_start, "fps": frame_rate(scene.render), "source": label}
+
+    def motion_of(world):
+        loc, fwd, up = [], [], []
+        for m in world:
+            t, r = m.translation, m.to_3x3().normalized()
+            x, z = r.col[0], r.col[2]
+            loc.append([round(t.x * unit, 4), round(-t.y * unit, 4), round(t.z * unit, 4)])
+            fwd.append([round(x.x, 7), round(-x.y, 7), round(x.z, 7)])
+            up.append([round(z.x, 7), round(-z.y, 7), round(z.z, 7)])
+        return {"frame_start": scene.frame_start, "frame_end": scene.frame_end, "fps": frame_rate(scene.render),
+                "location": loc, "forward": fwd, "up": up}
+
+    def export_characters():
+        """Each armature with skinned meshes -> one skeletal FBX (rest pose, at the origin) plus one
+        animation FBX per baked animation (the scene timeline, and every action of the rig)."""
+        out, places = {}, []
+        char_dir = os.path.join(out_dir, "characters")
+        os.makedirs(char_dir, exist_ok=True)
+        for ci, (aname, c) in enumerate(sorted(chars.items())):
+            arm = c["arm"]
+            yield 0.75, f"Character {ci + 1} of {len(chars)}: {aname}"
+            tmp_arm = skeletal.temp_armature(arm, work)
+            temp_objs.append(tmp_arm)
+            asset = names.make("SK_", aname)
+            inv = arm.matrix_world.inverted()
+            parts, slot_keys, slot_names, slot_faces, baked_any = [], [], [], [], False
+            lo, hi = [1e30] * 3, [-1e30] * 3
+            for p in sorted(c["meshes"], key=lambda p: p["name"]):
+                obj = p["obj"]
+                mesh = skeletal.rest_mesh(context, obj, arm)
+                if mesh is None or len(mesh.polygons) == 0:
+                    report.warn(f"'{obj.name}' has no faces; skipped")
+                    continue
+                temp_meshes.append(mesh)
+                slots = _fix_slots(obj, mesh)
+                if keep_normals:
+                    triangulate_keep_normals(mesh)
+                tmp = bpy.data.objects.new(obj.name, mesh)
+                work.collection.objects.link(tmp)
+                temp_objs.append(tmp)
+                if len(tmp.vertex_groups) == 0:
+                    for vg in obj.vertex_groups:
+                        tmp.vertex_groups.new(name=vg.name)
+                tmp.parent = tmp_arm
+                tmp.matrix_world = inv @ obj.matrix_world
+                mod = tmp.modifiers.new("Armature", 'ARMATURE')
+                mod.object = tmp_arm
+                keys, snames, baked = yield from assign_slots(obj, mesh, tmp, slots, asset)
+                baked_any = baked_any or baked
+                fidx = np.empty(len(mesh.polygons), dtype=np.int32)
+                mesh.polygons.foreach_get("material_index", fidx)
+                faces = np.bincount(fidx, minlength=len(snames))[:len(snames)].tolist()
+                for k, sn, nf in zip(keys, snames, faces):
+                    if sn in slot_names:
+                        slot_faces[slot_names.index(sn)] += nf
+                    else:
+                        slot_keys.append(k)
+                        slot_names.append(sn)
+                        slot_faces.append(nf)
+                m2a = tmp.matrix_world
+                for v in mesh.vertices:
+                    w = m2a @ v.co
+                    for i in range(3):
+                        lo[i], hi[i] = min(lo[i], w[i]), max(hi[i], w[i])
+                parts.append(tmp)
+            if not parts:
+                continue
+            path = os.path.join(char_dir, asset + ".fbx")
+            yield 0.78, f"Character {aname}: skeletal mesh"
+            skeletal.export_fbx(context, work, [tmp_arm] + parts, tmp_arm, path)
+            entry = {"asset_name": asset, "skeleton": asset[3:] + "_Skeleton", "file": "characters/" + asset + ".fbx",
+                     "sha1": _sha1(path), "armature": aname, "material_slots": slot_keys, "slot_names": slot_names,
+                     "slot_faces": slot_faces, "baked": baked_any, "custom_normals": keep_normals,
+                     "bones": [b.name for b in arm.data.bones if b.use_deform],
+                     "meshes": [p.name for p in parts], "bounds_min": lo, "bounds_max": hi,
+                     "animations": []}
+            for p in parts:
+                bpy.data.objects.remove(p, do_unlink=True)
+                temp_objs.remove(p)
+            scene_anim, motion = None, None
+            library = [a for a in skeletal.actions_for(arm) if a not in temp_actions] if export_anims else []
+            if not asset_mode and (skeletal.is_animated(arm) or _chain_moves(arm)):
+                frames = list(range(scene.frame_start, scene.frame_end + 1))
+                data = c.get("scene_sample") or (yield from drive(
+                    skeletal.sample(context, scene, arm, frames), f"Character {aname}: scene", 0.79, 0.02))
+                if skeletal.poses_change(data["bones"]):
+                    a = anim_entry(arm, tmp_arm, data["bones"], "Scene", char_dir, scene.frame_start)
+                    entry["animations"].append(a)
+                    scene_anim = a["asset_name"]
+                if skeletal.moves(data["world"]):
+                    motion = motion_of(data["world"])
+            if library:
+                for act in library:
+                    first, last = (int(round(v)) for v in act.frame_range)
+                    restore = skeletal._assign_action(arm, act)
+                    try:
+                        data = yield from drive(skeletal.sample(context, scene, arm, list(range(first, last + 1))),
+                                                f"Character {aname}: action {act.name}", 0.81, 0.02)
+                    finally:
+                        restore()
+                    entry["animations"].append(anim_entry(arm, tmp_arm, data["bones"], act.name, char_dir, first))
+            out[aname] = entry
+            places.append({"name": aname, "label": safe_name(aname), "character": aname,
+                           "collection": c["collection"], "unreal": to_unreal(arm.matrix_world, unit),
+                           "matrix_world": [list(r) for r in arm.matrix_world],
+                           "animation": scene_anim, "motion": motion})
+        if out:
+            n_anim = sum(len(e["animations"]) for e in out.values())
+            report.warn(f"{len(out)} character(s) exported as skeletal meshes with {n_anim} animation(s) "
+                        f"(Characters: {char_mode.title()}): " + ", ".join(sorted(out)))
+        return out, places
+
     try:
         for place in placements:
             obj, matrix = place["obj"], place["matrix"]
@@ -675,6 +1098,8 @@ def export_steps(context, settings, result):
                              else _camera_entry(obj, matrix, unit, scene))
                     entry.update(name=place["name"], label=safe_name(place["name"]),
                                  collection=place["collection"])
+                    if place["name"] in cam_anim:
+                        entry["animation"] = cam_anim[place["name"]]
                     target = lights if obj.type == 'LIGHT' else cameras
                     node["ref"] = len(target)
                     target.append(entry)
@@ -704,47 +1129,7 @@ def export_steps(context, settings, result):
                 work.collection.objects.link(tmp)
                 temp_objs.append(tmp)
                 fbx_path = os.path.join(mesh_dir, asset + ".fbx")
-                entries = [resolve(m) if m is not None else None for m in slots]
-                variants = [None] * len(slots)
-                if bake_on and any(e is not None and baker.needs_bake(e) for e in entries):
-                    stems = [f"{m.name}_{asset[3:]}" if m is not None else "" for m in slots]
-                    yield 0.75 * len(meshes) / mesh_total, f"Baking materials of {obj.name}"
-                    with context.temp_override(scene=work, view_layer=work.view_layers[0]):
-                        variants, new_tex, ok = baker.bake_mesh(context, tmp, slots, entries, stems, tex_dir,
-                                                                resolution, names, report)
-                    baked_textures.update(new_tex)
-                    if ok:
-                        _first_uv(mesh, baker.BAKE_UV)
-                if not any(v is not None for v in variants):
-                    _first_uv(mesh)
-                # One stand-in material per slot, named after the Unreal Material Instance it gets.
-                # A material used in two slots gives two stand-ins (MI_X, MI_X__slot2) so both slots
-                # survive the FBX export; both point to the same Unreal material.
-                repeats = {}
-                for m in slots:
-                    if m is not None:
-                        repeats[m.name] = repeats.get(m.name, 0) + 1
-                slot_keys, slot_names, seen = [], [], {}
-                for i, m in enumerate(slots):
-                    if m is None:
-                        mat_key = "__empty__"
-                        mi_name = register(mat_key, empty_entry(), "EmptySlot")
-                    elif variants[i] is not None:
-                        mat_key = f"{material_key(m, entries[i])}@{asset}"
-                        if repeats[m.name] > 1:
-                            mat_key += f"#{i}"      # each slot was baked on its own
-                        mi_name = register(mat_key, variants[i], f"{m.name}_{asset[3:]}")
-                    else:
-                        mat_key = material_key(m, entries[i])
-                        mi_name = register(mat_key, base_entries[mat_key], mat_key)
-                    n = seen[mi_name] = seen.get(mi_name, 0) + 1
-                    stand = stand_in(mi_name if n == 1 else f"{mi_name}__slot{n}")
-                    if i < len(mesh.materials):
-                        mesh.materials[i] = stand
-                    else:                   # a mesh with no slots at all gets one neutral slot
-                        mesh.materials.append(stand)
-                    slot_keys.append(mat_key)
-                    slot_names.append(stand.name)
+                slot_keys, slot_names, baked_any = yield from assign_slots(obj, mesh, tmp, slots, asset)
                 fidx = np.empty(len(mesh.polygons), dtype=np.int32)
                 mesh.polygons.foreach_get("material_index", fidx)
                 slot_faces = np.bincount(fidx, minlength=len(slot_names))[:len(slot_names)].tolist()
@@ -755,7 +1140,7 @@ def export_steps(context, settings, result):
                 meshes[key] = {
                     "asset_name": asset, "file": "meshes/" + asset + ".fbx", "sha1": _sha1(fbx_path),
                     "material_slots": slot_keys,
-                    "baked": any(v is not None for v in variants),
+                    "baked": baked_any,
                     "custom_normals": keep_normals, "tangents": keep_normals and asset not in no_tangents,
                     "slot_names": slot_names,
                     "slot_faces": slot_faces,
@@ -775,8 +1160,13 @@ def export_steps(context, settings, result):
                 "collection": place["collection"], "instancer": place["instancer"],
                 "matrix_world": [list(r) for r in matrix],
                 "unreal": to_unreal(matrix, unit),
+                "attach": place.get("attach"),
             })
+        if chars:
+            characters, char_places = yield from export_characters()
     finally:
+        for act in temp_actions:
+            bpy.data.actions.remove(act)
         for tmp in temp_objs:
             bpy.data.objects.remove(tmp, do_unlink=True)
         for mesh in temp_meshes:
@@ -786,14 +1176,22 @@ def export_steps(context, settings, result):
         bpy.data.scenes.remove(work)
 
     meshes = {k: v for k, v in meshes.items() if v is not None}
-    if not meshes:
+    if not meshes and not characters:
         raise ExportError("None of the objects had any geometry to export.")
 
     used_images = {}        # image name -> set of usages, from the materials that are really exported
+    unconvertible = 0
     for key in sorted(materials):
         entry = materials[key]
         for w in entry.get("warnings", []) + entry.get("bake_warnings", []):
             report.warn(f"Material '{entry['name']}': {w}")
+        if not rebuild and entry.get("bake_warnings"):
+            unconvertible += 1
+        gm = entry.get("graph")
+        if gm:
+            for tname, iname in gm["textures"].items():
+                if iname:
+                    used_images.setdefault(iname, set()).add("color" if gm["samplers"][tname] == "color" else "data")
         for channel, c in entry["channels"].items():
             refs = [(c.get("texture"), "normal" if channel == "normal" else
                      "color" if channel in ("base_color", "emission_color") else "data")]
@@ -801,9 +1199,7 @@ def export_steps(context, settings, result):
                 refs.append((c["ao"]["texture"], "data"))
             for tex, usage in refs:
                 if tex and tex["image"] not in baked_textures:
-                    used_images.setdefault(tex["image"], set())
-                    if tex["channel"] != "a":
-                        used_images[tex["image"]].add(usage)
+                    used_images.setdefault(tex["image"], set()).add("alpha" if tex["channel"] == "a" else usage)
         for k in [k for k in entry if k.startswith("_")]:
             del entry[k]
 
@@ -865,6 +1261,10 @@ def export_steps(context, settings, result):
         shown = ", ".join(no_tangents[:5]) + (f" and {len(no_tangents) - 5} more" if len(no_tangents) > 5 else "")
         report.warn(f"{len(no_tangents)} mesh(es) have no UV map, so no tangents were exported for them "
                     f"(Unreal computes their own): {shown}")
+    if cam_anim:
+        frames = scene.frame_end - scene.frame_start + 1
+        report.warn(f"{len(cam_anim)} animated camera(s) kept with every frame ({scene.frame_start}-"
+                    f"{scene.frame_end}, {frames} frames) -> Level Sequence in Unreal: " + ", ".join(sorted(cam_anim)))
     world = {"type": "none"} if asset_mode else _export_world(scene, out_dir, names, report)
     groups = {"mode": "AS_IS", "units": [], "blueprints": {}}
     if group_mode != 'AS_IS':
@@ -881,6 +1281,33 @@ def export_steps(context, settings, result):
     elif skew:
         report.warn(f"{len(skew)} slanted piece(s) kept exact by baking the slant into "
                     f"{sum(1 for k, v in meshes.items() if v and '~' in k)} mesh copy(ies)")
+    if unconvertible:
+        report.warn(f"{unconvertible} material(s) use nodes the Convert mode can't follow"
+                    f" ({'baked' if bake_on else 'plain placeholder values used'}). Set Materials to "
+                    f"'Rebuild Node Graphs' to rebuild them as real Unreal materials.")
+    if rebuild:
+        used_fams = {e["graph"]["family"] for e in materials.values() if e.get("graph")}
+        families = {k: v for k, v in families.items() if k in used_fams}
+        n_inst = sum(1 for e in materials.values() if e.get("graph"))
+        sizes = sorted((len(f["members"]) for f in families.values()), reverse=True)
+        report.warn(f"Materials rebuilt from nodes: {n_inst} instance(s) of {len(families)} base material(s) "
+                    f"({' + '.join(str(x) for x in sizes[:8])}{' + ...' if len(sizes) > 8 else ''})"
+                    + (f", {len(functions)} Material Function(s)" if functions else ""))
+        for fam in families.values():
+            for note in fam.get("notes", []):
+                report.warn(f"{fam['name']}: {note}")
+        fell = sorted((n, why) for n, why in graph_failed.items() if n in base_entries)
+        if fell:
+            how = "baked" if bake_on else "converted with placeholders"
+            report.warn(f"{len(fell)} material(s) {how} instead of rebuilt: "
+                        + "; ".join(f"{n} ({why})" for n, why in fell[:12]) + (" ..." if len(fell) > 12 else ""))
+    soft = sorted(e["name"] for e in materials.values() if e["blend_mode"] in ("translucent", "dithered")
+                  and alpha._kinds.get(e["name"]) == 'soft'
+                  and getattr(bpy.data.materials.get(e["name"]), "surface_render_method", "") == 'DITHERED')
+    if soft:
+        kind = "Dithered Mask" if alpha.soft_blend == "dithered" else "Translucent"
+        report.warn(f"{len(soft)} material(s) with in-between alpha values become {kind} in Unreal (Soft Alpha): "
+                    + ", ".join(soft[:12]) + (" ..." if len(soft) > 12 else ""))
     r = scene.render
 
     manifest = {
@@ -895,8 +1322,12 @@ def export_steps(context, settings, result):
         "units": {"scale_length": scene.unit_settings.scale_length, "to_unreal": unit},
         "textures": textures, "materials": materials, "node_groups": mat_exp.node_groups,
         "meshes": meshes, "objects": objects, "lights": lights, "cameras": cameras, "world": world,
+        "characters": characters, "character_placements": char_places,
+        "control_rig": getattr(settings, "control_rig", 'NONE'),
         "hierarchy": groups,
-        "render": {"resolution": [r.resolution_x, r.resolution_y], "fps": r.fps / r.fps_base},
+        "graphs": {"families": families, "functions": functions} if rebuild else None,
+        "render": {"resolution": [r.resolution_x, r.resolution_y], "fps": r.fps / r.fps_base,
+                   "frame_rate": frame_rate(r), "frame_start": scene.frame_start, "frame_end": scene.frame_end},
         "warnings": report.warnings,
     }
     manifest_path = os.path.join(out_dir, "manifest.json")
@@ -910,13 +1341,14 @@ def export_steps(context, settings, result):
     except OSError as exc:
         report.warn(f"Could not write {POINTER_FILE}: {exc}")
 
-    report.summary = (f"{len(meshes)} meshes, {len(materials)} materials, "
+    report.summary = (f"{len(meshes)} meshes, " + (f"{len(characters)} characters, " if characters else "")
+                      + f"{len(materials)} materials, "
                       f"{len({t['asset_name'] for t in textures.values()})} textures, "
                       f"{len(objects)} objects"
                       + (f", {sum(1 for m in meshes.values() if m.get('baked'))} baked" if baked_textures else "")
                       + (f", {len(lights)} lights, {len(cameras)} cameras" if not asset_mode else "")
                       + (f", {len(groups['units'])} groups" if group_mode == 'GROUPED' else "")
-                      + (f", {len(groups['units'])} houses as {len(groups['blueprints'])} Blueprints"
+                      + (f", {len(groups['units'])} groups as {len(groups['blueprints'])} Blueprints"
                          if group_mode == 'BLUEPRINT' else "")
                       + f" in {time.time() - t0:.1f}s")
     result["manifest"], result["report"] = manifest_path, report

@@ -6,6 +6,8 @@ import os
 
 import bpy
 
+from .alpha import Reader
+
 _BASE_NODE_PROPS = {p.identifier for p in bpy.types.Node.bl_rna.properties}
 _SIMPLE = {'BOOLEAN', 'INT', 'FLOAT', 'STRING', 'ENUM'}
 
@@ -53,8 +55,9 @@ def _dump_struct(obj, skip=(), depth=0):
 
 
 class MaterialExporter:
-    def __init__(self, report):
+    def __init__(self, report, alpha=None):
         self.report = report
+        self.alpha = alpha or Reader()
         self.images = {}        # image name -> {"image": Image, "usage": set()}
         self.node_groups = {}   # group name -> dumped tree
 
@@ -501,6 +504,12 @@ class MaterialExporter:
         if entry["shader"] == "glass" or transmission > 0.5:
             entry["blend_mode"] = "translucent"
         elif alpha_used:
-            blended = getattr(mat, "surface_render_method", 'DITHERED') == 'BLENDED'
-            entry["blend_mode"] = "translucent" if blended else "masked"
+            entry["blend_mode"] = self.alpha.blend(mat)
+            img = bpy.data.images.get(alpha["texture"]["image"]) if alpha["texture"] else None
+            if img is not None and entry["blend_mode"] != "masked" and alpha["texture"]["channel"] != 'a' \
+                    and not img.is_float and not img.colorspace_settings.is_data:
+                warn(f"Alpha texture '{img.name}' is set to {img.colorspace_settings.name}; in Convert mode its greys "
+                     f"come out lighter than in Blender. Set it to Non-Color, or use Rebuild Node Graphs")
+        elif alpha and alpha.get("unsupported"):
+            entry["_alpha_blend"] = self.alpha.blend(mat)        # used if the alpha gets baked
         return entry

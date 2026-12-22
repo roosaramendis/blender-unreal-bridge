@@ -4,7 +4,13 @@ import unreal
 from .importer import import_latest, import_manifest  # noqa: F401
 from .masters import rebuild_masters  # noqa: F401
 
-__version__ = "0.15.0"
+
+def open_advanced(manifest_path=None):
+    """Menu entry: the Advanced Import window (PySide6)."""
+    from .ui import open_advanced as _open
+    _open(manifest_path)
+
+__version__ = "0.19.2"
 
 
 def register_menu():
@@ -19,11 +25,15 @@ def register_menu():
         e.set_string_command(unreal.ToolMenuStringCommandType.PYTHON, "", command)
         sub.add_menu_entry("BlenderBridge", e)
 
-    entry("ImportLatest", "Import Latest Blender Export",
-          "Import whatever the Blender addon exported last",
+    entry("ImportLatest", "Quick Import",
+          "Import the latest Blender export in one click: everything is rebuilt from Blender",
           "import blender_bridge; blender_bridge.import_latest()")
+    entry("AdvancedImport", "Advanced Import...",
+          "See what the latest Blender export brings in or changes, pick what to import, and keep "
+          "the changes you made in Unreal",
+          "import blender_bridge; blender_bridge.open_advanced()")
     entry("RebuildMasters", "Rebuild Master Materials",
           "Delete and re-create the BlenderBridge master materials",
           "import blender_bridge; blender_bridge.rebuild_masters()")
     menus.refresh_all_widgets()
-    unreal.log("[BlenderBridge] ready - menu: Blender Bridge > Import Latest Blender Export")
+    unreal.log("[BlenderBridge] ready - menu: Blender Bridge > Quick Import / Advanced Import")

@@ -230,6 +230,8 @@ def bake_mesh(context, obj, slots, entries, variant_names, tex_dir, resolution, 
             if "alpha" in slot.images:
                 key = save(slot.images["alpha"], "Alpha", "data", False)
                 plain("alpha", _texture_ref(key, "r"), invert=False, scale=1.0)
+                if entry["blend_mode"] == "opaque":
+                    entry["blend_mode"] = entry.get("_alpha_blend", "masked")
             rough, metal = slot.images.get("roughness"), slot.images.get("metallic")
             if rough is not None or metal is not None:
                 # pack into one texture: R = 1 (no AO), G = roughness, B = metallic

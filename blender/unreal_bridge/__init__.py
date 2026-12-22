@@ -31,15 +31,14 @@ class UnrealBridgeSettings(bpy.types.PropertyGroup):
     hierarchy: EnumProperty(
         name="Hierarchy",
         items=[('AS_IS', "As Is", "Every piece is its own actor at its world position"),
-               ('GROUPED', "Grouped", "Parents (e.g. an empty holding a house) become actors in the level "
-                                      "and their children are attached, so the house moves as one"),
-               ('BLUEPRINT', "Blueprint", "Each parent with its children becomes a Blueprint; identical "
-                                          "copies and collection instances share one Blueprint")],
+               ('GROUPED', "Grouped", "Objects that belong together stay together: move the group and "
+                                      "everything in it moves too. Cameras always stay separate"),
+               ('BLUEPRINT', "Blueprint", "Each group becomes a reusable Blueprint; identical copies share "
+                                          "one Blueprint. Cameras always stay separate")],
         default='AS_IS')
     group_by: EnumProperty(
         name="Group By",
-        items=[('PARENT', "Parent", "Each top-level object with children (e.g. an empty holding a house) "
-                                    "becomes one group / Blueprint"),
+        items=[('PARENT', "Parent", "An object and everything parented to it is one group"),
                ('COLLECTION', "Collection", "Each collection that holds objects (each Outliner folder in "
                                             "Unreal) becomes one group / Blueprint. Origin: the collection's "
                                             "Instance Offset if set, else the bottom-centre of its contents")],
@@ -53,10 +52,51 @@ class UnrealBridgeSettings(bpy.types.PropertyGroup):
         description="Triangulate each mesh in Blender first, keeping every corner normal exactly, then "
                     "export with smoothing groups and Blender's tangents; Unreal uses them as they are. "
                     "Off: Unreal computes normals and tangents itself")
-    bake: BoolProperty(
-        name="Bake Procedural Materials", default=True,
-        description="Materials that can't be converted node by node (Noise, Color Ramp, mixed shaders, ...) "
-                    "are baked to textures. A mesh that needs it gets a new UV map and all its materials baked")
+    characters: EnumProperty(
+        name="Characters",
+        items=[('AUTO', "Auto",
+                "A mesh skinned to an armature becomes a character (skeletal mesh) only if the armature's bones "
+                "move in the scene timeline (in Assets mode: if the armature has an action). Other skinned meshes "
+                "stay static meshes, posed as they look, grouped with their armature"),
+               ('ALL', "All Skinned Meshes", "Every mesh skinned to an armature becomes a character"),
+               ('NONE', "None", "No characters: everything is exported as static meshes")],
+        default='AUTO')
+    export_animations: BoolProperty(
+        name="Export Actions", default=True,
+        description="Characters (meshes skinned to an armature) also get every action of their armature as an "
+                    "Animation Sequence in Unreal. The animation playing in the scene is always exported")
+    control_rig: EnumProperty(
+        name="Control Rig",
+        items=[('NONE', "None", "Characters come in with their skeleton and animations only"),
+               ('FK', "FK Control Rig",
+                "Each character also gets a Control Rig asset with one control per bone, and its scene animation "
+                "is put on Unreal's FK Control Rig in the Level Sequence, ready to edit with controls")],
+        default='NONE')
+    material_mode: EnumProperty(
+        name="Materials",
+        items=[('REBUILD', "Rebuild Node Graphs",
+                "Rebuild the node setups as Unreal material graphs. Materials with the same setup share one "
+                "base material, and each becomes an instance of it with its own textures and values"),
+               ('CONVERT', "Convert",
+                "Each material becomes an instance of the plugin's ready-made master materials "
+                "(textures and values mapped onto it)")],
+        default='REBUILD')
+    soft_alpha: EnumProperty(
+        name="Soft Alpha",
+        items=[('TRANSLUCENT', "Translucent",
+                "Smooth see-through. Overlapping see-through surfaces can be drawn in the wrong order in Unreal"),
+               ('DITHERED', "Dithered Mask",
+                "Sorts and shadows correctly, but looks a bit grainy. Closest to Blender's Dithered")],
+        default='TRANSLUCENT',
+        description="What materials whose alpha has in-between values become in Unreal. "
+                    "Hard cutouts (only on or off) are always Masked")
+    fallback: EnumProperty(
+        name="If a Material Can't Be Done",
+        items=[('BAKE', "Bake", "Bake it to textures (a mesh that needs it gets a new UV map)"),
+               ('PLACEHOLDER', "Placeholder",
+                "Plain values instead, with the right name, so you can rebuild it in Unreal yourself")],
+        default='BAKE',
+        description="For materials that use nodes the chosen mode can't do")
     bake_resolution: EnumProperty(
         name="Bake Size",
         items=[('512', "512", ""), ('1024', "1024", ""), ('2048', "2048", ""), ('4096', "4096", "")],
@@ -195,9 +235,14 @@ class UNREALBRIDGE_PT_panel(bpy.types.Panel):
         col.label(text="Imports into: " + exporter.content_path(s.unreal_root), icon='FILE_FOLDER')
         col.prop(s, "export_name")
         col.prop(s, "custom_normals")
-        col.prop(s, "bake")
+        col.prop(s, "characters")
+        col.prop(s, "export_animations")
+        col.prop(s, "control_rig")
+        col.prop(s, "material_mode")
+        col.prop(s, "soft_alpha")
+        col.prop(s, "fallback")
         sub = col.row()
-        sub.enabled = s.bake
+        sub.enabled = s.fallback == 'BAKE'
         sub.prop(s, "bake_resolution")
         if STATUS["running"]:
             box = layout.box()

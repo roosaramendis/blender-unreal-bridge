@@ -1,7 +1,7 @@
 {
 	"FileVersion": 3,
-	"Version": 3,
-	"VersionName": "0.15.0",
+	"Version": 1902,
+	"VersionName": "0.19.2",
 	"FriendlyName": "Blender Bridge",
 	"Description": "One-click import of assets and scenes exported by the Blender 'Unreal Bridge' addon.",
 	"Category": "Importers",

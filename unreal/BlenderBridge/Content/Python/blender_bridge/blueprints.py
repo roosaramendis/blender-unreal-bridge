@@ -46,15 +46,51 @@ class _Builder:
 
     def _clear(self, handles):
         """Re-import: remove every component we added last time (the scene root stays)."""
-        doomed = []
+        doomed, datas = [], {}
         for h in handles[1:]:
-            obj = self._obj(h)
-            if obj is not None and obj.get_name() != "DefaultSceneRoot":
-                doomed.append(h)
-        # The gathered list goes parent-before-child. Delete in reverse, one at a time, so a child
-        # is never deleted after its parent is already gone (Unreal raises an ensure for that).
-        for h in reversed(doomed):
-            self.sds.delete_subobjects(self.root, [h], self.bp)
+            data = self.lib.get_data(h)
+            obj = self.lib.get_object(data)
+            if obj is None or self._keep(data, obj):
+                continue
+            doomed.append(h)
+            datas[id(h)] = data
+        # Delete deepest first, using Unreal's own attachment info: a component is only ever
+        # deleted when nothing is attached to it any more, so Unreal never has to promote
+        # children (that promotion is what raised the "ParentNode" ensure).
+        above = {id(h): [a for a in doomed if a is not h and self._attached(datas[id(h)], a)] for h in doomed}
+        depth = {}
+
+        def level(h, seen=()):
+            if id(h) not in depth:
+                parents = [a for a in above[id(h)] if id(a) not in seen]
+                depth[id(h)] = 1 + max((level(a, seen + (id(h),)) for a in parents), default=0)
+            return depth[id(h)]
+
+        for h in sorted(doomed, key=level, reverse=True):
+            try:
+                if self.lib.is_handle_valid(h):
+                    self.sds.delete_subobjects(self.root, [h], self.bp)
+            except Exception as exc:
+                self.log.warn(f"Blueprint '{self.bp.get_name()}': could not remove an old component ({exc})")
+
+    def _keep(self, data, obj):
+        """The Blueprint's own scene root and anything inherited from a parent class stay."""
+        if obj.get_name().startswith("DefaultSceneRoot"):
+            return True
+        for test in ("is_default_scene_root", "is_inherited_component", "is_native_component"):
+            fn = getattr(self.lib, test, None)
+            try:
+                if fn is not None and fn(data):
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def _attached(self, data, handle):
+        try:
+            return bool(self.lib.is_attached_to(data, handle))
+        except Exception:
+            return False
 
     def add(self, cls, parent, label):
         params = unreal.AddNewSubobjectParams(parent_handle=parent or self.root, new_class=cls,
@@ -114,7 +150,9 @@ def _build(bp, unit, man, mesh_assets, instanced, log):
         elif kind == "light":
             light = man["lights"][n["ref"]]
             cls = getattr(unreal, LIGHT_COMPONENTS.get(light["type"], ""), None)
-            if cls is None:
+            if (light.get("label") or light["name"]) in man.get("_skip_lights", ()):
+                kind = "empty"          # unticked in Advanced Import
+            elif cls is None:
                 log.warn(f"light '{light['name']}': type {light['type']} is not supported")
                 kind = "empty"
             else:

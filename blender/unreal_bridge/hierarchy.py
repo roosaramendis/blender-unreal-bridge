@@ -100,6 +100,10 @@ def build(nodes, objects, lights, cameras, to_unreal, unit, mode, instanced, nam
     group_by 'COLLECTION': each collection (Outliner folder) that directly holds objects is a unit,
     with its origin at pivots[collection path].
     Marks member entries in objects / lights / cameras with "unit" and returns the manifest block."""
+    # Cameras always stay their own actors (a tracked camera must keep its exact animation and
+    # never end up inside a group or Blueprint). Here they only hold the structure together, so a
+    # parent or collection holding nothing but a camera makes no group.
+    nodes = [dict(n, kind="empty", ref=None) if n["kind"] == "camera" else n for n in nodes]
     by_name = {n["name"]: n for n in nodes}
     by_coll = group_by == 'COLLECTION'
     children = defaultdict(list)
@@ -242,7 +246,7 @@ def collection_pivots(nodes, report):
     for n in nodes:
         if n["collection"] and n.get("corners"):
             pts[n["collection"]].extend(n["corners"])
-        elif n["collection"] and n["ref"] is not None:
+        elif n["collection"] and n["ref"] is not None and n["kind"] != "camera":
             pts[n["collection"]].append(n["matrix"].translation.copy())
     out = {}
     for coll in {n["collection"] for n in nodes if n["collection"]}:
