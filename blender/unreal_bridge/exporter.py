@@ -15,11 +15,11 @@ import math
 from mathutils import Matrix, Vector
 
 from . import alpha as alpha_mod
-from . import baker, graph, hierarchy, skeletal
+from . import baker, graph, hierarchy, scatter, skeletal
 from .materials import MaterialExporter
 
-FORMAT_VERSION = 3
-ADDON_VERSION = "0.19.2"
+FORMAT_VERSION = 4
+ADDON_VERSION = "0.20.0"
 MESH_TYPES = {'MESH', 'CURVE', 'SURFACE', 'FONT', 'META'}
 POINTER_FILE = os.path.join(os.path.expanduser("~"), ".config", "blender_bridge", "last_export.json")
 # Blender image format -> extension Unreal can import
@@ -640,9 +640,10 @@ def _copy_and_hash(job, path):
     return _sha1(path)
 
 
-def _placements(context, settings, depsgraph, report):
-    """Everything to export as (object, world matrix): the chosen objects themselves plus every
-    instance they generate (collection instances, Geometry Nodes object instances, particles)."""
+def _placements(context, settings, report):
+    """Everything to export as (object, world matrix): the chosen objects themselves plus the pieces
+    of collection instances. Scattered copies (Geometry Nodes, particles) come back separately.
+    Returns (placements, scatters, temporary objects)."""
     scene = context.scene
     if settings.mode == 'ASSETS' or settings.selected_only:
         chosen = list(context.selected_objects)
@@ -656,31 +657,35 @@ def _placements(context, settings, depsgraph, report):
             "collection": paths.get(o.name), "instancer": None,
             "parent": o.parent.name if o.parent is not None and o.parent.name in chosen_names else None}
            for o in sorted(chosen, key=lambda o: o.name)]
-    counts, generated = {}, 0
-    for inst in depsgraph.object_instances:
-        if not inst.is_instance or inst.parent is None:
-            continue
-        parent = inst.parent.original
-        if parent.name not in chosen_names:
-            continue
-        src = inst.object.original
-        if src.name == parent.name:
-            continue            # text / curve objects list their own mesh as an "instance"
-        if bpy.data.objects.get(src.name) != src:
-            generated += 1      # geometry made inside Geometry Nodes, not a real object
-            continue
+    for p in out:
+        if scatter.hides_itself(p["obj"]):
+            p["structural"] = True              # Show Emitter is off: only its copies are exported
+    with scatter.render_counts(context, chosen) as depsgraph:
+        loose, scatters, generated, skipped = scatter.collect(depsgraph, chosen_names, MESH_TYPES)
+    counts = {}
+    for parent, src, matrix in loose:
         n = counts[parent.name] = counts.get(parent.name, 0) + 1
-        out.append({"obj": src, "matrix": inst.matrix_world.copy(),
-                    "name": f"{parent.name}.{src.name}.{n:03d}",
+        out.append({"obj": src, "matrix": matrix, "name": f"{parent.name}.{src.name}.{n:03d}",
                     "collection": paths.get(parent.name), "instancer": parent.name,
                     "parent": parent.name})
-    if generated:
-        report.warn(f"{generated} Geometry Nodes instance(s) of generated geometry were skipped "
-                    f"(only instances of real objects are exported)")
+    for sc in scatters:
+        sc.collection = paths.get(sc.parent.name)
+        for sname, s in sc.sources.items():     # the scattered meshes themselves, exported once each
+            s["place"] = {"obj": s["obj"], "matrix": Matrix.Identity(4), "name": f"{sc.parent.name}*{sname}",
+                          "collection": None, "instancer": sc.parent.name, "parent": None, "source_only": True}
+            out.append(s["place"])
+    if skipped:
+        report.warn(f"{skipped} scattered hair curve(s), point cloud(s) or volume(s) skipped: only meshes can be copied")
+    realized, strands = scatter.cant_follow(chosen, scatters)
+    if realized:
+        report.warn("Realize Instances merges the copies into one mesh, so these arrive as a single mesh. "
+                    "Remove that node to get real copies: " + ", ".join(realized[:12]))
+    if strands:
+        report.warn("Hair strands can't be exported yet (Unreal needs a Groom for them): " + ", ".join(strands[:12]))
     if settings.mode == 'SCENE' and getattr(settings, "hierarchy", 'AS_IS') != 'AS_IS':
         # Parents that aren't exported themselves (hidden for render, or not selected) still hold
         # the hierarchy together: add them as structure only.
-        have = {p["name"] for p in out}
+        have = {p["name"] for p in out if not p.get("source_only")}
         for p in list(out):
             o = p["obj"] if p["instancer"] is None else None
             while o is not None and o.parent is not None and o.parent.name not in have:
@@ -695,7 +700,7 @@ def _placements(context, settings, depsgraph, report):
                 p["parent"] = p["obj"].parent.name if p["obj"].parent.name in have else None
     if not any(p["obj"].type in MESH_TYPES and not p.get("structural") for p in out):
         raise ExportError("No mesh objects to export.")
-    return out
+    return out, scatters, generated
 
 
 def run_export(context, settings):
@@ -734,7 +739,8 @@ def export_steps(context, settings, result):
     mat_exp = MaterialExporter(report, alpha)
     depsgraph = context.evaluated_depsgraph_get()
     yield 0.0, "Collecting objects"
-    placements = _placements(context, settings, depsgraph, report)
+    placements, scatters, generated = _placements(context, settings, report)
+    depsgraph = context.evaluated_depsgraph_get()
     # Meshes skinned to an armature become characters (skeletal meshes), not static meshes.
     # Characters setting: AUTO = only rigs whose bones move in the scene timeline (in Assets mode:
     # rigs that have an action), ALL = every skinned mesh, NONE = never. Skinned meshes of other
@@ -804,10 +810,25 @@ def export_steps(context, settings, result):
     nodes = []
     skew = {}
     pivots = None
+    scatter_as = getattr(settings, "scatter_as", 'AUTO')
+
+    def as_foliage(sc):
+        return scatter_as == 'FOLIAGE' or (scatter_as == 'AUTO' and sc.kind == 'HAIR')
+
+    def scatter_label(sc):
+        several = sum(1 for o in scatters if o.parent.name == sc.parent.name) > 1
+        return safe_name(f"{sc.parent.name}_{sc.system or 'Nodes'}" if several else sc.parent.name)
+
+    def scatter_node(sc, ref=0):
+        return {"name": f"{sc.parent.name}*{sc.system}", "parent": sc.parent.name, "kind": "scatter", "ref": ref,
+                "label": scatter_label(sc) + "_Scatter", "collection": sc.collection,
+                "matrix": scatter.origin_of(sc.parent)}
     if not asset_mode:
         yield 0.0, "Checking transforms"
-        plan = []
+        plan = [scatter_node(sc) for sc in scatters if not as_foliage(sc)]
         for p in placements:
+            if p.get("source_only"):
+                continue
             k = hierarchy.node_kind(p["obj"].type, MESH_TYPES)
             plan.append({"name": p["name"], "parent": p.get("parent"), "kind": "empty" if p.get("structural") else k,
                          "label": safe_name(p["name"]), "ref": 0 if k in ("light", "camera") else None,
@@ -820,7 +841,8 @@ def export_steps(context, settings, result):
         skew = hierarchy.plan_skew(plan, group_mode, group_by, pivots, to_unreal, unit)
 
     meshes, objects = {}, []
-    temp_objs, temp_meshes = [], []
+    temp_objs, temp_meshes = list(generated), [o.data for o in generated]
+    instancers = {sc.parent.name for sc in scatters}
     base_entries = {}                   # Blender material name -> resolved entry (before baking)
     materials = {}                      # manifest key -> entry
     baked_textures = {}
@@ -1075,9 +1097,41 @@ def export_steps(context, settings, result):
                         f"(Characters: {char_mode.title()}): " + ", ".join(sorted(out)))
         return out, places
 
+    scatter_list, matcher = [], scatter.Matcher()
+
+    def scatter_entry(sc):
+        """Manifest entry of one scatter; the copies themselves are kept in "data" until written."""
+        origin = scatter.origin_of(sc.parent)
+        parts, slanted = [], 0
+        for sname in sorted(sc.sources):
+            s = sc.sources[sname]
+            if s["place"].get("mesh") is None:
+                continue
+            groups_, bent = scatter.transforms(s["rows"], origin, unit)
+            slanted += bent
+            for mirrored, data in groups_:
+                parts.append({"mesh": s["place"]["mesh"], "mirrored": mirrored, "count": len(data), "data": data})
+        if not parts:
+            return None
+        total = sum(p["count"] for p in parts)
+        label = scatter_label(sc)
+        foliage = as_foliage(sc)
+        if foliage and any(p["mirrored"] for p in parts):
+            foliage = False
+            report.warn(f"Scatter '{label}' has mirrored copies, which foliage can't show, so it becomes an "
+                        f"instanced actor")
+        if slanted:
+            report.warn(f"Scatter '{label}': {slanted} of {total} copies are slanted, because '{sc.parent.name}' is "
+                        f"scaled unevenly. Unreal gets the closest match; Apply Scale in Blender makes them exact")
+        return {"name": f"{sc.parent.name}*{sc.system}", "label": label + "_Scatter", "kind": sc.kind,
+                "as": "FOLIAGE" if foliage else "ACTOR", "instancer": sc.parent.name, "collection": sc.collection,
+                "unreal": to_unreal(origin, unit), "count": total, "parts": parts,
+                "sha1": matcher.key(parts), "blueprint": None}
+
     try:
         for place in placements:
             obj, matrix = place["obj"], place["matrix"]
+            source_only = place.get("source_only")
             original = matrix
             fix = skew.get(place["name"])
             if fix is not None:
@@ -1088,7 +1142,8 @@ def export_steps(context, settings, result):
                     "matrix": hierarchy.aim_matrix(matrix) if kind in ("light", "camera") else matrix}
             if kind == "mesh" and not place.get("structural"):
                 node["corners"] = [original @ Vector(c) for c in obj.bound_box]
-            nodes.append(node)
+            if not source_only:
+                nodes.append(node)
             if place.get("structural"):
                 node["kind"] = "empty"
                 continue
@@ -1112,7 +1167,8 @@ def export_steps(context, settings, result):
                 yield 0.75 * len(meshes) / mesh_total, f"Mesh {len(meshes) + 1} of {mesh_total}: {obj.name}"
                 mesh, slots = _build_temp_mesh(obj, depsgraph, bake_scale=asset_mode)
                 if mesh is None:
-                    report.warn(f"'{obj.name}' has no faces; skipped")
+                    if obj.name not in instancers:
+                        report.warn(f"'{obj.name}' has no faces; skipped")
                     meshes[key] = None
                     continue
                 temp_meshes.append(mesh)
@@ -1153,6 +1209,9 @@ def export_steps(context, settings, result):
                 temp_objs.remove(tmp)
             if meshes[key] is None:
                 continue
+            if source_only:
+                place["mesh"] = key
+                continue
             node["ref"] = len(objects)
             objects.append({
                 "name": place["name"], "label": safe_name(place["name"]), "type": obj.type, "mesh": key,
@@ -1164,6 +1223,14 @@ def export_steps(context, settings, result):
             })
         if chars:
             characters, char_places = yield from export_characters()
+        if not asset_mode:
+            yield 0.75, "Scattered copies"
+            for sc in scatters:
+                entry = scatter_entry(sc)
+                if entry is not None:
+                    if entry["as"] == "ACTOR":
+                        nodes.append(scatter_node(sc, len(scatter_list)))
+                    scatter_list.append(entry)
     finally:
         for act in temp_actions:
             bpy.data.actions.remove(act)
@@ -1269,7 +1336,8 @@ def export_steps(context, settings, result):
     groups = {"mode": "AS_IS", "units": [], "blueprints": {}}
     if group_mode != 'AS_IS':
         groups = hierarchy.build(nodes, objects, lights, cameras, to_unreal, unit, group_mode,
-                                 getattr(settings, "instance_repeats", True), names, report, group_by, pivots)
+                                 getattr(settings, "instance_repeats", True), names, report, group_by, pivots,
+                                 scatters=scatter_list)
         inside = sum(1 for o in objects if o.get("unit") is not None)
         outside = [o for o in objects if o.get("unit") is None]
         scene_coll = sum(1 for o in outside if not o.get("collection"))
@@ -1281,6 +1349,28 @@ def export_steps(context, settings, result):
     elif skew:
         report.warn(f"{len(skew)} slanted piece(s) kept exact by baking the slant into "
                     f"{sum(1 for k, v in meshes.items() if v and '~' in k)} mesh copy(ies)")
+    shared = {}                 # equal scatters share one Blueprint
+    for i, e in enumerate(scatter_list):
+        in_blueprint = group_mode == 'BLUEPRINT' and e.get("unit") is not None
+        if not in_blueprint:
+            if e["sha1"] not in shared:
+                shared[e["sha1"]] = names.make("BP_", e["label"])
+            e["blueprint"] = shared[e["sha1"]]
+        if e["as"] == "FOLIAGE":
+            for p in e["parts"]:
+                p["foliage"] = names.make("FT_", f"{e['label'][:-8]}_{meshes[p['mesh']]['asset_name'][3:]}")
+        e["file"] = f"scatter/{i:03d}_{e['label']}.bin"
+        scatter.write(os.path.join(out_dir, *e["file"].split("/")), e["parts"])
+    if scatter_list:
+        def line(e):
+            n = len({p["mesh"] for p in e["parts"]})
+            how = "foliage" if e["as"] == "FOLIAGE" else "instanced"
+            return f"{e['label'][:-8]}: {e['count']:,} copies of {n} mesh{'es' if n != 1 else ''} ({how})"
+        report.warn(f"{len(scatter_list)} scatter(s), copies stay copies: " + "; ".join(line(e) for e in scatter_list[:12])
+                    + (" ..." if len(scatter_list) > 12 else ""))
+    elif scatters and asset_mode:
+        report.warn(f"Assets mode: {len(scatters)} scatter(s) export only the meshes they scatter, once each. "
+                    f"Use Scene mode for the copies")
     if unconvertible:
         report.warn(f"{unconvertible} material(s) use nodes the Convert mode can't follow"
                     f" ({'baked' if bake_on else 'plain placeholder values used'}). Set Materials to "
@@ -1321,7 +1411,7 @@ def export_steps(context, settings, result):
         "source_blend": bpy.data.filepath,
         "units": {"scale_length": scene.unit_settings.scale_length, "to_unreal": unit},
         "textures": textures, "materials": materials, "node_groups": mat_exp.node_groups,
-        "meshes": meshes, "objects": objects, "lights": lights, "cameras": cameras, "world": world,
+        "meshes": meshes, "objects": objects, "scatters": scatter_list, "lights": lights, "cameras": cameras, "world": world,
         "characters": characters, "character_placements": char_places,
         "control_rig": getattr(settings, "control_rig", 'NONE'),
         "hierarchy": groups,

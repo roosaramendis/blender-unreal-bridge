@@ -48,6 +48,7 @@ Both import the most recent export (Advanced Import can also open any other expo
 Where Blender and Unreal differ, you choose what wins:
 
 - **Material instances**: *Use Blender*, *Keep Unreal*, or *Merge*. Merge keeps the settings you changed in Unreal and takes everything else from Blender.
+- **Scattered foliage**: *Use Blender* or *Keep Unreal* (keeps what you painted or erased).
 - **Camera animation**: *Use Blender* or *Keep Unreal*. Either way, tracks you added under a camera in the Level Sequence stay, and so does your camera cut.
 
 Unticked items are left exactly as they are in Unreal. Actors in the map, Blueprints and characters are always rebuilt from Blender. Your choices are remembered for the next Advanced Import of the same export.
@@ -88,6 +89,7 @@ Cameras are never put into a group or Blueprint. They always come in as their ow
 - **Selected Only**: export only what you have selected.
 - **Instance Repeated Pieces**: if the same object appears many times inside a group, Unreal draws it as one instanced object. This is faster and uses less memory, so leave it on.
 - **Export Custom Normals**: keeps your shading exactly as it looks in Blender. Leave it on unless you want Unreal to calculate the normals itself.
+- **Scatter As** (Scene mode only): what scattered objects become in Unreal: *Auto*, *Instanced Actor* or *Foliage* (see Scattered objects below).
 - **Characters**: which skinned meshes become characters (see Characters below).
 - **Export Actions**: characters also bring every action of their armature as an animation (see Characters below).
 - **Control Rig**: *None*, or *FK Control Rig* to get controls for your characters in Unreal (see Characters below).
@@ -120,6 +122,26 @@ You don't have to change anything in Blender. The exporter looks at the actual a
 
 The export report lists the materials it found in-between values in. If two materials have the same node setup but one is a cutout and the other is soft, they get two base materials.
 
+## Scattered objects
+
+Rocks, grass, trees or props scattered with **Geometry Nodes** or with **hair / emitter particles** (Render As Object or Collection) stay real copies in Unreal. Each scattered mesh is exported once, and Unreal gets a list of where every copy goes. Nothing is merged into one big mesh, so scenes with many thousands of copies stay light.
+
+**Scatter As** decides what a scatter becomes:
+
+- **Auto** (default): hair particles become Foliage. Geometry Nodes and emitter particles become an Instanced Actor.
+- **Instanced Actor**: one actor per scatter (`BP_<name>_Scatter`) with one instanced component per mesh. You can move, hide or delete the whole scatter as one thing. In Blueprint mode, a scatter that belongs to a group is built into that group's Blueprint.
+- **Foliage**: each scattered mesh gets a Foliage Type (`Foliage/FT_...`) and the copies are added to the level's foliage. You can erase, select and paint copies in Unreal's Foliage mode. Foliage belongs to the level, so it's never part of a group or Blueprint.
+
+Good to know:
+
+- You get the amount you'd see in a **render**, even if the viewport shows fewer particles.
+- If **Show Emitter** is off, the emitter mesh isn't exported.
+- Shapes made inside Geometry Nodes (Cube, Ico Sphere, ...) work too.
+- **Realize Instances** merges the copies into one mesh inside Blender, so they arrive as one mesh. The export report tells you which objects do this; remove the node to get real copies.
+- If the object you scatter on is scaled unevenly, copies can be slanted in a way Unreal can't show. Use **Apply Scale** in Blender first; the report warns you.
+- Scatters don't move: they're exported as they are on the current frame.
+- **Re-importing foliage**: Quick Import puts Blender's version back, so copies you painted or erased on these Foliage Types are lost. In Advanced Import, pick *Keep Unreal* to keep your edits. Foliage you painted with your own Foliage Types is never touched.
+
 ## Characters
 
 A mesh that is skinned to an armature (Armature modifier plus vertex weights) can come into Unreal as a character. The **Characters** setting decides which ones do:
@@ -147,6 +169,7 @@ Armatures used only as parents or sockets (meshes parented to a bone, no weights
 - Meshes, with their position, rotation and scale
 - Materials and textures (color, roughness, metal, normal map, emission, transparency, glass), including packed textures. Formats Unreal can't read reliably (such as .dds game textures) are written as lossless PNG, exactly as Blender shows them.
 - Material slots, in the same order as in Blender
+- Objects scattered with Geometry Nodes or particles, as real instances or foliage (see Scattered objects above)
 - Lights, cameras and the world/HDRI (Scene mode)
 - Camera animation: keyframes, animated parents, constraints and tracked cameras (Camera Solver). The camera is recorded on every frame and turned into a Level Sequence (`LS_<Name>`) with the same frame rate and frame range, looking through your active camera.
 - Characters: skinned meshes with their skeleton and animations (see Characters above)
@@ -160,7 +183,8 @@ When you export again, Unreal skips anything that hasn't changed, so re-imports 
 - Animated lights, and animated objects that aren't characters or cameras
 - UDIM textures
 - Blender's Sky Texture
-- Geometry Nodes that create new geometry
+- Hair strands and fur (Unreal needs a Groom for these)
+- Animated scatters and random colors per scattered copy
 
 ## Linux + KDE tip
 

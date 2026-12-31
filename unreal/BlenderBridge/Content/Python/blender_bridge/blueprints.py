@@ -110,7 +110,8 @@ class _Builder:
         return handle, self._obj(handle)
 
 
-def _build(bp, unit, man, mesh_assets, instanced, log):
+def _build(bp, unit, man, mesh_assets, instanced, log, base_dir=""):
+    from . import scatter
     from .importer import configure_camera, configure_light
     b = _Builder(bp, log)
     nodes = unit["nodes"]
@@ -161,6 +162,12 @@ def _build(bp, unit, man, mesh_assets, instanced, log):
         elif kind == "camera":
             handle, comp = b.add(unreal.CineCameraComponent, parent, n["label"])
             configure_camera(comp, man["cameras"][n["ref"]], log)
+        elif kind == "scatter":
+            handle, comp = b.add(unreal.SceneComponent, parent, n["label"])
+            _set_relative(comp, n["local"], log)
+            handles[n["id"]] = handle
+            scatter.add_components(b, handle, man["scatters"][n["ref"]], base_dir, man, mesh_assets, log)
+            continue
         if kind == "empty":
             if n["id"] == 0:
                 continue            # the Blueprint's own scene root stands in for the root empty
@@ -201,6 +208,10 @@ def _build(bp, unit, man, mesh_assets, instanced, log):
                 h, c = b.add(unreal.StaticMeshComponent, handles.get(n["parent"]), n["label"])
                 c.set_static_mesh(mesh)
                 _set_relative(c, n["local"], log)
+    finish_blueprint(bp, log)
+
+
+def finish_blueprint(bp, log):
     try:
         unreal.BlueprintEditorLibrary.compile_blueprint(bp)
     except Exception as exc:
@@ -220,7 +231,7 @@ def _get_blueprint(folder, name):
     return bp, path
 
 
-def place_blueprints(eas, man, root, mesh_assets, log):
+def place_blueprints(eas, man, root, mesh_assets, log, base_dir=""):
     from .importer import _finish_actor, _folder
     hierarchy = man["hierarchy"]
     folder = root + "/Blueprints"
@@ -229,7 +240,7 @@ def place_blueprints(eas, man, root, mesh_assets, log):
         unit = hierarchy["units"][info["source_unit"]]
         try:
             bp, path = _get_blueprint(folder, name)
-            _build(bp, unit, man, mesh_assets, hierarchy.get("instanced", True), log)
+            _build(bp, unit, man, mesh_assets, hierarchy.get("instanced", True), log, base_dir)
             classes[name] = unreal.EditorAssetLibrary.load_blueprint_class(path)
         except Exception as exc:
             log.warn(f"Blueprint '{name}' failed: {exc}")

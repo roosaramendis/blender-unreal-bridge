@@ -6,14 +6,14 @@ import re
 
 import unreal
 
-from . import blueprints, characters, controlrig, graphs, masters, sequence
+from . import blueprints, characters, controlrig, graphs, masters, scatter, sequence
 from .util import Log, asset_tools, exists, get_prop, load, set_prop
 
 POINTER_FILE = os.path.join(os.path.expanduser("~"), ".config", "blender_bridge", "last_export.json")
 OVERVIEW_MAP = "/Game/BlenderBridge/Maps/BB_AssetOverview"
 TEMPLATE_MAP = "/Engine/Maps/Templates/Template_Default"
 TAG = "BlenderBridge"
-SUPPORTED_VERSION = 3
+SUPPORTED_VERSION = 4
 mel = unreal.MaterialEditingLibrary
 CHANNEL_MASK = {"r": (1, 0, 0, 0), "g": (0, 1, 0, 0), "b": (0, 0, 1, 0), "a": (0, 0, 0, 1), "rgb": (1, 0, 0, 0)}
 
@@ -34,7 +34,7 @@ def import_manifest(manifest_path, options=None):
     options = None: Quick Import - everything is rebuilt from Blender (as it always was).
     options = dict from Advanced Import (see plan.options_from_plan):
       meshes {skip}, materials {skip, choice}, lights {skip}, cameras {skip},
-      camera_anim {skip, choice}, world {skip}, delete [asset paths]"""
+      camera_anim {skip, choice}, scatters {skip, choice}, world {skip}, delete [asset paths]"""
     log = Log()
     if not os.path.isfile(manifest_path):
         _dialog("Import failed", f"Manifest not found:\n{manifest_path}")
@@ -1119,6 +1119,8 @@ def _place_scene(man, base_dir, root, mesh_assets, log, options=None):
     skip_lights = opts.get("lights", {}).get("skip", set())
     skip_cams = opts.get("cameras", {}).get("skip", set())
     skip_world = bool(opts.get("world", {}).get("skip"))
+    skip_scatters = opts.get("scatters", {}).get("skip", set())
+    scatter_labels = {_label(s) for s in man.get("scatters", [])}
     man["_skip_lights"] = skip_lights          # lights inside Blueprints / groups too
     reuse = {}                                   # camera label -> existing actor
     if exists(path):
@@ -1136,6 +1138,8 @@ def _place_scene(man, base_dir, root, mesh_assets, log, options=None):
                     continue
                 if skip_world and label in WORLD_LABELS:
                     continue
+                if label in skip_scatters and label in scatter_labels:
+                    continue
             eas.destroy_actor(actor)
         leftovers = [a for a in eas.get_all_level_actors()
                      if isinstance(a, (unreal.DirectionalLight, unreal.SkyLight))]
@@ -1151,7 +1155,7 @@ def _place_scene(man, base_dir, root, mesh_assets, log, options=None):
         return grouped and entry.get("unit") is not None
 
     count = 0
-    placed = {"objects": {}, "lights": {}, "cameras": {}}     # Grouped mode: index -> actor
+    placed = {"objects": {}, "lights": {}, "cameras": {}, "scatters": {}}     # Grouped mode: index -> actor
     for i, obj in enumerate(man["objects"]):
         mesh = mesh_assets.get(obj["mesh"])
         if mesh is None or (member(obj) and groups["mode"] == "BLUEPRINT"):
@@ -1187,6 +1191,11 @@ def _place_scene(man, base_dir, root, mesh_assets, log, options=None):
                 _finish_actor(actor, item.get("label") or item["name"], _folder(item))
                 placed[kind + "s"][i] = actor
                 count += 1
+    try:
+        n, placed["scatters"] = scatter.place(eas, man, base_dir, root, mesh_assets, _finish_actor, _folder, log, options)
+        count += n
+    except Exception as exc:
+        log.warn(f"scatters failed: {exc}")
     char_assets = man.get("_char_assets") or {}
     placed_chars = {}
     if char_assets:
@@ -1213,7 +1222,7 @@ def _place_scene(man, base_dir, root, mesh_assets, log, options=None):
             if groups["mode"] == "GROUPED":
                 count += _attach_groups(eas, man, placed, log)
             else:
-                count += blueprints.place_blueprints(eas, man, root, mesh_assets, log)
+                count += blueprints.place_blueprints(eas, man, root, mesh_assets, log, base_dir)
         except Exception as exc:
             log.warn(f"{groups['mode'].lower()} placement failed: {exc}")
     try:
@@ -1269,7 +1278,7 @@ def spawn_group_root(eas, transform, label, folder):
 def _attach_groups(eas, man, placed, log):
     """Grouped mode: empties become actors and every piece is attached to its parent, keeping
     its exact world position (Unreal works out the relative transform)."""
-    kinds = {"mesh": "objects", "light": "lights", "camera": "cameras"}
+    kinds = {"mesh": "objects", "light": "lights", "camera": "cameras", "scatter": "scatters"}
     rule = unreal.AttachmentRule.KEEP_WORLD
     made = 0
     for unit in man["hierarchy"]["units"]:
@@ -1279,6 +1288,8 @@ def _attach_groups(eas, man, placed, log):
             actor = None
             if node["ref"] is not None and node["kind"] in kinds:
                 actor = placed[kinds[node["kind"]]].get(node["ref"])
+            if actor is None and node["kind"] == "scatter":
+                continue        # left out in Advanced Import
             if actor is None:   # an empty (or a piece that failed to place): stand-in actor
                 actor = spawn_group_root(eas, node["world"], node["label"], folder)
                 if actor is None:

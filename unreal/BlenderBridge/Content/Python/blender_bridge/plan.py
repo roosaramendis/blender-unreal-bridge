@@ -6,7 +6,7 @@ import os
 
 import unreal
 
-from . import graphs, importer, masters, sequence
+from . import graphs, importer, masters, scatter, sequence
 from .util import Log, exists, load
 
 # statuses
@@ -20,7 +20,7 @@ GONE = "Gone from Blender"
 PRESENT = "In Unreal"
 
 CHOICES = {"blender": "Use Blender", "unreal": "Keep Unreal", "merge": "Merge (keep my edits)"}
-ASSET_DIRS = ("Meshes", "Materials", "Textures", "Blueprints")
+ASSET_DIRS = ("Meshes", "Materials", "Textures", "Blueprints", "Foliage")
 
 
 def _item(id, name, status, tick=True, choices=(), choice=None, note=""):
@@ -133,6 +133,30 @@ def _camera_animation(man):
     return items
 
 
+def _scatters(man, root, present, map_exists, map_open):
+    """Foliage: Blender's or Unreal's version. Instanced actors: in or left as they are. Scatters
+    inside a group's Blueprint aren't listed (Blueprints are always rebuilt)."""
+    items = []
+    blueprint_mode = (man.get("hierarchy") or {}).get("mode") == "BLUEPRINT"
+    for sc in man.get("scatters") or []:
+        label = scatter.label_of(sc)
+        n = f"{sc['count']:,} copies"
+        if sc["as"] != "FOLIAGE":
+            if not (blueprint_mode and sc.get("unit") is not None):
+                items.append(_item("scatter:" + label, label, PRESENT if present(label) else NEW,
+                                   note=n + ", instanced actor. Unticked: left out (or left as it is in Unreal)"))
+            continue
+        state = scatter.foliage_state(root, sc, map_open) if map_exists else "new"
+        status = {"new": NEW, "same": SAME, "blender": BLENDER, "unreal": UNREAL, "both": BOTH}[state]
+        # nothing new in Blender: keeping what's in the level is always safe
+        choice = "blender" if state in ("new", "blender") else "unreal"
+        note = n + ", foliage. Keep Unreal keeps what you painted or erased"
+        if state != "new" and not map_open:
+            note += ". Open the export's map first to see if you did"
+        items.append(_item("scatter:" + label, label, status, True, ("blender", "unreal"), choice, note))
+    return items
+
+
 def _world(man, present):
     world = man.get("world") or {}
     if world.get("type", "none") == "none":
@@ -150,6 +174,10 @@ def _expected(man):
     world = man.get("world") or {}
     if world.get("asset_name"):
         names.add(world["asset_name"])
+    for sc in man.get("scatters") or []:
+        names |= {p["foliage"] for p in sc["parts"] if p.get("foliage")}
+        if sc.get("blueprint"):
+            names.add(sc["blueprint"])
     for unit in (man.get("hierarchy") or {}).get("units", []):
         if unit.get("blueprint"):
             names.add(unit["blueprint"])
@@ -204,6 +232,8 @@ def build_plan(manifest_path):
                    {"id": "cameras", "title": "Cameras", "items": cams},
                    {"id": "camera_anim", "title": "Camera animation (Level Sequence)",
                     "items": _camera_animation(man)},
+                   {"id": "scatters", "title": "Scattered copies",
+                    "items": _scatters(man, root, present, map_exists, map_open)},
                    {"id": "world", "title": "World / HDRI", "items": _world(man, present)}]
     groups.append({"id": "gone", "title": "Gone from Blender (in Unreal, not in this export)",
                    "items": _gone(man, root)})
@@ -248,7 +278,7 @@ def options_from_plan(plan):
     """Ticks and choices -> importer options."""
     o = {"meshes": {"skip": set()}, "materials": {"skip": set(), "choice": {}},
          "lights": {"skip": set()}, "cameras": {"skip": set()},
-         "camera_anim": {"skip": set(), "choice": {}}, "world": {"skip": False}, "delete": []}
+         "camera_anim": {"skip": set(), "choice": {}}, "scatters": {"skip": set(), "choice": {}}, "world": {"skip": False}, "delete": []}
     for g in plan["groups"]:
         for it in g["items"]:
             kind, _, key = it["id"].partition(":")
@@ -260,7 +290,7 @@ def options_from_plan(plan):
                 o["world"]["skip"] = not it["tick"]
                 continue
             section = {"mesh": "meshes", "mat": "materials", "light": "lights", "cam": "cameras",
-                       "anim": "camera_anim"}[kind]
+                       "anim": "camera_anim", "scatter": "scatters"}[kind]
             if not it["tick"]:
                 o[section]["skip"].add(key)
             elif it["choice"] and "choice" in o[section]:

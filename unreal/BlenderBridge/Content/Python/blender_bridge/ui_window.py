@@ -233,7 +233,8 @@ class AdvancedImportWindow(QtWidgets.QWidget):
         take = sum(1 for it in items if it["tick"] and it["status"] != P.GONE)
         left = sum(1 for it in items if not it["tick"] and it["status"] != P.GONE)
         conflicts = sum(1 for it in items if it["status"] in (P.UNREAL, P.BOTH, P.NO_RECORD))
-        keep = sum(1 for it in items if it["tick"] and it["choice"] in ("unreal", "merge"))
+        keep = sum(1 for it in items if it["tick"] and it["choice"] in ("unreal", "merge")
+                   and it["status"] in (P.UNREAL, P.BOTH, P.NO_RECORD))
         delete = sum(1 for it in items if it["tick"] and it["status"] == P.GONE)
         parts = [f"{take} item(s) from Blender", f"{left} left out / left as they are"]
         if conflicts:

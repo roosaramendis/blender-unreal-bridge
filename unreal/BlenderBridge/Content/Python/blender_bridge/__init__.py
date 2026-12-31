@@ -10,7 +10,7 @@ def open_advanced(manifest_path=None):
     from .ui import open_advanced as _open
     _open(manifest_path)
 
-__version__ = "0.19.2"
+__version__ = "0.20.0"
 
 
 def register_menu():

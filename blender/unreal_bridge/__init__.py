@@ -61,6 +61,17 @@ class UnrealBridgeSettings(bpy.types.PropertyGroup):
                ('ALL', "All Skinned Meshes", "Every mesh skinned to an armature becomes a character"),
                ('NONE', "None", "No characters: everything is exported as static meshes")],
         default='AUTO')
+    scatter_as: EnumProperty(
+        name="Scatter As",
+        items=[('AUTO', "Auto",
+                "Hair particles become Foliage. Geometry Nodes and emitter particles become an Instanced Actor"),
+               ('ACTOR', "Instanced Actor",
+                "One actor per scatter, with one instanced component per mesh. Easy to move, hide or delete as one thing"),
+               ('FOLIAGE', "Foliage",
+                "Unreal foliage: you can erase and paint copies with the Foliage tool. It belongs to the level, "
+                "so it isn't part of any group or Blueprint")],
+        default='AUTO',
+        description="What objects scattered with Geometry Nodes or particles become in Unreal")
     export_animations: BoolProperty(
         name="Export Actions", default=True,
         description="Characters (meshes skinned to an armature) also get every action of their armature as an "
@@ -230,6 +241,7 @@ class UNREALBRIDGE_PT_panel(bpy.types.Panel):
                 col.prop(s, "group_by")
             if s.hierarchy == 'BLUEPRINT':
                 col.prop(s, "instance_repeats")
+            col.prop(s, "scatter_as")
         col.prop(s, "export_dir")
         col.prop(s, "unreal_root")
         col.label(text="Imports into: " + exporter.content_path(s.unreal_root), icon='FILE_FOLDER')

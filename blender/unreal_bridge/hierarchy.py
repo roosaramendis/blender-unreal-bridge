@@ -94,7 +94,7 @@ def _rounded(t):
 
 
 def build(nodes, objects, lights, cameras, to_unreal, unit, mode, instanced, names, report,
-          group_by='PARENT', pivots=None, failures=None):
+          group_by='PARENT', pivots=None, failures=None, scatters=()):
     """nodes: [{name, parent, kind, matrix, ref, label, collection, structural}] for every placement.
     group_by 'PARENT': each top-level object with children is a unit.
     group_by 'COLLECTION': each collection (Outliner folder) that directly holds objects is a unit,
@@ -132,6 +132,8 @@ def build(nodes, objects, lights, cameras, to_unreal, unit, mode, instanced, nam
             return "empty"
         if n["kind"] == "mesh":
             return "mesh:" + objects[n["ref"]]["mesh"]
+        if n["kind"] == "scatter":
+            return "scatter:" + (scatters[n["ref"]]["sha1"] if scatters else n["name"])
         entry = (lights if n["kind"] == "light" else cameras)[n["ref"]]
         keep = {k: v for k, v in entry.items() if k not in ("name", "label", "collection", "unreal", "unit")}
         return n["kind"] + ":" + json.dumps(keep, sort_keys=True, default=str)
@@ -188,7 +190,9 @@ def build(nodes, objects, lights, cameras, to_unreal, unit, mode, instanced, nam
             return
         for n in members:
             if n["ref"] is not None:
-                {"mesh": objects, "light": lights, "camera": cameras}[n["kind"]][n["ref"]]["unit"] = ui
+                target = {"mesh": objects, "light": lights, "camera": cameras, "scatter": scatters}[n["kind"]]
+                if target:                       # (plan_skew asks without scatters)
+                    target[n["ref"]]["unit"] = ui
         entry = {"name": name, "label": root_label, "collection": folder,
                  "world": to_unreal(root_m, unit), "nodes": unit_nodes, "blueprint": None}
         if mode == 'BLUEPRINT':
@@ -298,7 +302,7 @@ def plan_skew(nodes, mode, group_by, pivots, to_unreal, unit):
     if mode != 'AS_IS':
         for _ in range(16):
             probe = [dict(n, matrix=current[n["name"]],
-                          ref=i if n["kind"] in ("mesh", "light", "camera") else None)
+                          ref=i if n["kind"] in ("mesh", "light", "camera", "scatter") else None)
                      for i, n in enumerate(nodes)]
             dummy = [{"mesh": n["name"]} for n in nodes]
             fails = {}
